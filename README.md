@@ -48,7 +48,7 @@ Pass a directory (or several) and the script searches it recursively for audio f
 
 With more than one episode, the work is pipelined. Resolve can only transcribe one file at a time, so it works through the episodes one by one. Speaker identification and reformatting for finished episodes run in the background (`-j/--jobs` workers, default 2). Writing speaker names back to Resolve and exporting take a few seconds and happen between transcriptions. At most `jobs + 1` episodes are in progress at once, so if reformatting falls behind, Resolve waits.
 
-A batch never prompts: speaker names are handled as with `--yes`. Each episode's messages are prefixed with `[n/total name]`. A failure ends only that episode; the run finishes with a summary and exits non-zero if any episode failed. In a directory search, `-f` does not re-transcribe episodes that already have a transcript; it only applies to audio files named on the command line. Ctrl-C stops the batch and removes its temporary work directories. A transcription Resolve has already started keeps running there and is reused next time.
+A batch never prompts: speaker names are handled as with `--yes`. Resolve's `Speaker NNNN` labels are shared across the whole Resolve project, so the same label is the same voice in every episode. Once an episode in the run has a name for a label, later episodes use that name without asking OpenAI again, which keeps names consistent (no "Hank Paulson" in one episode and "Henry Paulson" in the next). Two episodes whose speaker identification runs at the same time can't share names with each other. A name saved earlier in an episode's own `<episode>.speakers.json` still takes priority. Each episode's messages are prefixed with `[n/total name]`. A failure ends only that episode; the run finishes with a summary and exits non-zero if any episode failed. In a directory search, `-f` does not re-transcribe episodes that already have a transcript; it only applies to audio files named on the command line. Ctrl-C stops the batch and removes its temporary work directories. A transcription Resolve has already started keeps running there and is reused next time.
 
 Useful options:
 
@@ -66,7 +66,7 @@ Unless you pass `--no-sidecars` (or set `sidecars = false` under `[pipeline]`), 
 | File | Contents |
 | --- | --- |
 | `<episode>.resolve.txt` | The full Resolve-format transcript: timecodes, speaker names, segment text. Saved before reformatting, so it survives a reformat failure. |
-| `<episode>.speakers.json` | Speaker identification notes: for each unlabeled label, the AI suggestion, confidence, evidence, the final name and how it was decided (`accepted`, `edited`, `skipped`, `auto-accepted`, `auto-skipped`), plus the model and whether the Resolve write worked (`resolve_write`). |
+| `<episode>.speakers.json` | Speaker identification notes: for each unlabeled label, the AI suggestion, confidence, evidence, the final name and how it was decided (`accepted`, `edited`, `skipped`, `auto-accepted`, `auto-skipped`, or `batch-reused` with the `source` episode it came from), plus the model and whether the Resolve write worked (`resolve_write`). |
 
 They're written atomically (a hidden `.<name>.tmp` file renamed into place), and they're replaced on each run without needing `-f`; `-f` only guards the final transcript.
 

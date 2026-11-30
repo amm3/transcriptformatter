@@ -286,7 +286,7 @@ def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt,
         write_out("All speakers are labeled")
         return {}, [], None
 
-    show_name, episode_title = speaker_id.episode_info(audio_file)
+    show_name, episode_title, description = speaker_id.episode_info(audio_file)
     now = time.strftime('%Y-%m-%dT%H:%M:%S%z')
     notes = {
         'version': SPEAKERS_VERSION,
@@ -295,6 +295,7 @@ def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt,
         'audio_file': os.path.basename(audio_file),
         'show': show_name,
         'episode_title': episode_title,
+        'has_description': bool(description),
         'model': None,
         'min_confidence': min_confidence,
         'speakers': {},
@@ -345,7 +346,8 @@ def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt,
     write_status(f"Asking {model} to identify {len(todo)} speaker(s)...")
     try:
         suggestions = speaker_id.identify_speakers(
-            segments, show_name, episode_title, openai_config['api_key'], model)
+            segments, show_name, episode_title, openai_config['api_key'], model,
+            episode_description=description)
     except Exception as e:
         log_error(f"Speaker identification failed: {e}")
         suggestions = {}

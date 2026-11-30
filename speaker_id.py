@@ -16,6 +16,7 @@ import sys
 import os
 import re
 import json
+import html
 import argparse
 import configparser
 import logging
@@ -33,15 +34,17 @@ NO_SPEAKER_LABEL = "(no speaker)"   # how the None label is shown to the model
 MAX_EXCERPTS_PER_LABEL = 8
 MAX_EXCERPT_CHARS = 400
 OPENING_CHARS = 3000                # amount of the episode opening sent (hosts usually introduce guests here)
+MAX_DESCRIPTION_CHARS = 4000        # episode description (show notes) sent, at most
 
 UNLABELED_RE = re.compile(r'^Speaker \d+$')
 TIMESTAMP_RE = re.compile(r'^\[(\d{2}:\d{2}:\d{2}[:;]\d{2})\s*-\s*(\d{2}:\d{2}:\d{2}[:;]\d{2})\]$')
 
 SYSTEM_PROMPT = """You identify speakers in podcast transcripts.
 Some speakers are unlabeled: they have generic labels like "Speaker 1517" or no label at all.
-Use the show name, the episode title, the named speakers, what people say (introductions,
-names used in address, self-references, topics) and web searches (show notes, episode pages,
-guest lists) to work out who each unlabeled speaker is.
+Use the show name, the episode title, the episode description (show notes, when given),
+the named speakers, what people say (introductions, names used in address, self-references,
+topics) and web searches (show notes, episode pages, guest lists) to work out who each
+unlabeled speaker is.
 
 Rules:
 - Only name a person when the evidence supports it. Use null when you can't tell.
@@ -66,6 +69,7 @@ def main():
     parser.add_argument('--model', default=None, help="OpenAI model (default: [pipeline] speaker_id_model or %s)" % DEFAULT_MODEL)
     parser.add_argument('--show', default=None, help="Show name (default: parent folder of the transcript)")
     parser.add_argument('--title', default=None, help="Episode title (default: from .episode.json or the file name)")
+    parser.add_argument('--description', default=None, help="Episode description / show notes (default: from .episode.json)")
     parser.add_argument('-v', action='store_true', default=False, help="Print extra info")
     parser.add_argument('-vv', action='store_true', default=False, help="Print (more) extra info")
     args = parser.parse_args()
@@ -92,14 +96,18 @@ def main():
 
     api_key, config_model = load_config(args.config)
     model = args.model or config_model or DEFAULT_MODEL
-    show_name, episode_title = episode_info(args.transcript)
+    show_name, episode_title, description = episode_info(args.transcript)
     show_name = args.show or show_name
     episode_title = args.title or episode_title
+    if args.description is not None:
+        description = clean_description(args.description)
 
     write_out(f"Show: {show_name} | Episode: {episode_title} | Model: {model}")
+    write_out(f"Description: {f'yes ({len(description)} chars)' if description else 'no'}")
     write_out("Known speakers: " + (', '.join(known_speakers(segments)) or '(none)'))
 
-    suggestions = identify_speakers(segments, show_name, episode_title, api_key, model)
+    suggestions = identify_speakers(segments, show_name, episode_title, api_key, model,
+                                    episode_description=description)
 
     for label, indices in unlabeled.items():
         s = suggestions.get(label) or {}
@@ -204,24 +212,47 @@ def known_speakers(segments):
 
 def episode_info(path):
     """
-    (show_name, episode_title) for an audio or transcript path: the show is the
-    parent folder; the title comes from a sibling <basename>.episode.json if
-    present, otherwise the file name minus a 'YYYY-MM-DD_NNNNNN_' prefix.
+    (show_name, episode_title, description) for an audio or transcript path:
+    the show is the parent folder; the title and description come from a
+    sibling <basename>.episode.json if present. Without a title there, the title
+    is the file name minus a 'YYYY-MM-DD_NNNNNN_' prefix. The description is
+    plain text ('' when absent), cleaned and capped by clean_description().
     """
     path = os.path.abspath(path)
     show_name = os.path.basename(os.path.dirname(path))
     base = os.path.splitext(path)[0]
     episode_json = base + '.episode.json'
+    title, description = '', ''
     if os.path.isfile(episode_json):
         try:
             with open(episode_json, 'r', encoding='utf-8') as f:
-                title = (json.load(f).get('episode_title') or '').strip()
-            if title:
-                return show_name, title
+                data = json.load(f)
+            if isinstance(data, dict):
+                title = data.get('episode_title')
+                title = title.strip() if isinstance(title, str) else ''
+                description = data.get('description')
+                description = clean_description(description) if isinstance(description, str) else ''
         except (OSError, ValueError) as e:
             log_debug(f"Could not read {episode_json}: {e}")
-    title = re.sub(r'^\d{4}-\d{2}-\d{2}_\d+_', '', os.path.basename(base))
-    return show_name, title
+    if not title:
+        title = re.sub(r'^\d{4}-\d{2}-\d{2}_\d+_', '', os.path.basename(base))
+    return show_name, title, description
+
+
+def clean_description(text, limit=MAX_DESCRIPTION_CHARS):
+    """
+    Plain text from an episode description that may still hold HTML: tags
+    dropped (block tags become line breaks), entities unescaped, whitespace
+    collapsed, capped at `limit` characters.
+    """
+    text = text or ''
+    text = re.sub(r'(?i)<br\s*/?>|</?(p|div|li|ul|ol|h\d)\b[^>]*>', '\n', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = html.unescape(text).replace('\xa0', ' ')
+    text = re.sub(r'[ \t\r\f\v]+', ' ', text)
+    text = re.sub(r' *\n *', '\n', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return truncate(text, limit)
 
 
 def sidecar_path(audio_path, tag):
@@ -267,7 +298,7 @@ def format_line(seg):
     return f"[{seg.get('start') or '?'}] {label}: {truncate(seg.get('text'), MAX_EXCERPT_CHARS)}"
 
 
-def build_prompt(segments, show_name, episode_title, unlabeled):
+def build_prompt(segments, show_name, episode_title, unlabeled, episode_description=''):
     parts = [
         f"Show: {show_name}",
         f"Episode title: {episode_title}",
@@ -275,8 +306,10 @@ def build_prompt(segments, show_name, episode_title, unlabeled):
         "Unlabeled labels to identify: " + ', '.join(
             f'"{label or NO_SPEAKER_LABEL}" ({len(idx)} segments)' for label, idx in unlabeled.items()),
         "",
-        "=== Episode opening ===",
     ]
+    if episode_description:
+        parts += ["=== Episode description ===", episode_description, ""]
+    parts.append("=== Episode opening ===")
     used = 0
     for seg in segments:
         line = format_line(seg)
@@ -333,9 +366,11 @@ def parse_response(text, unlabeled):
     return result
 
 
-def identify_speakers(segments, show_name, episode_title, api_key, model=DEFAULT_MODEL):
+def identify_speakers(segments, show_name, episode_title, api_key, model=DEFAULT_MODEL,
+                      episode_description=''):
     """
     Ask OpenAI (Responses API with web search) to name the unlabeled speakers.
+    episode_description is the episode's plain-text show notes, if any.
     Returns {label: {'name': str|None, 'confidence': float, 'evidence': str}};
     label None means segments with no speaker.
     """
@@ -345,7 +380,7 @@ def identify_speakers(segments, show_name, episode_title, api_key, model=DEFAULT
     if not unlabeled:
         return {}
 
-    prompt = build_prompt(segments, show_name, episode_title, unlabeled)
+    prompt = build_prompt(segments, show_name, episode_title, unlabeled, episode_description)
     log_debug(f"Speaker ID prompt ({len(prompt)} chars):\n{prompt}")
     log_info(f"Asking {model} to identify {len(unlabeled)} unlabeled speaker(s)...")
 

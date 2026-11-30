@@ -28,7 +28,7 @@ One command from podcast audio to the final transcript:
 It runs these steps:
 
 1. **Transcribe** the audio in DaVinci Resolve using [`resolve_transcribe.py`](https://github.com/amm3/resolve_transcribe). If the clip is already in the Resolve project and transcribed, it reuses that transcription.
-2. **Identify unlabeled speakers** (segments labeled `Speaker 1517` or with no speaker) using `speaker_id.py`. It sends the show name, the episode title and excerpts to OpenAI, with web search enabled.
+2. **Identify unlabeled speakers** (segments labeled `Speaker 1517` or with no speaker) using `speaker_id.py`. It sends the show name, the episode title, the episode description and excerpts to OpenAI, with web search enabled. The title and description come from `<episode>.episode.json` (keys `episode_title` and `description`) when it exists; otherwise the title is the file name and there is no description.
 3. **Confirm** each suggested name: accept, edit or skip it. With `--yes`, it accepts suggestions at or above `--min-confidence` without asking.
 4. **Write the names back to Resolve** with `MediaPoolItem.SetTranscription()` (Resolve Studio 21.1.2+). Resolve enrolls new names in the project. The original transcription is backed up to the scratch directory first; if the write fails, that directory is kept and its path printed.
 5. **Export** the Resolve-format transcript and save it next to the audio as `<episode>.resolve.txt` (see below).
@@ -56,7 +56,7 @@ Unless you pass `--no-sidecars` (or set `sidecars = false` under `[pipeline]`), 
 
 They're written atomically (a hidden `.<name>.tmp` file renamed into place), and they're replaced on each run without needing `-f`; `-f` only guards the final transcript.
 
-On a rerun, labels already decided in `<episode>.speakers.json` reuse those decisions instead of calling OpenAI again (useful after a failed reformat, or when the Resolve write failed so the labels are still `Speaker 1517`). Pass `--redo-speakers` to ask again.
+On a rerun, labels already decided in `<episode>.speakers.json` reuse those decisions instead of calling OpenAI again (useful after a failed reformat, or when the Resolve write failed so the labels are still `Speaker 1517`). Pass `--redo-speakers` to ask again (for example after a description has been added to `<episode>.episode.json`).
 
 The `<episode>.<tag>.<ext>` naming keeps these out of the qdrant-rag podcast loader, which only indexes `<episode>.txt` when `<episode>.<audio ext>` sits next to it.
 

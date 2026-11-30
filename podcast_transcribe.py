@@ -117,6 +117,10 @@ class Context:
         self.resolve = None
         self.project = None
         self.media_pool = None
+        # Names accepted so far in this run, by Resolve label. Resolve's 'Speaker NNNN'
+        # labels are project-wide, so a label means the same voice in every episode.
+        self.known_speakers = {}   # label -> {'name': ..., 'source': audio file name}
+        self.known_lock = threading.Lock()
 
 
 def main():
@@ -488,10 +492,18 @@ def speaker_stage(ctx, ep):
     previous = None
     if ctx.sidecars and not ctx.args.redo_speakers:
         previous = load_speaker_notes(ep.speakers_file)
+    with ctx.known_lock:
+        known = dict(ctx.known_speakers)
     ep.mapping, ep.still_unlabeled, ep.notes = identify_and_confirm(
         ep.transcription, ep.audio_file, ctx.openai_config, ctx.pipeline, ctx.rt,
-        auto_yes=ctx.auto_yes, min_confidence=ctx.min_confidence, previous=previous
+        auto_yes=ctx.auto_yes, min_confidence=ctx.min_confidence, previous=previous, known=known
     )
+    # Share this episode's names with the episodes after it. The first name wins.
+    # Speakerless segments (label None) aren't one voice, so they're never shared.
+    with ctx.known_lock:
+        for label, name in ep.mapping.items():
+            if label is not None:
+                ctx.known_speakers.setdefault(label, {'name': name, 'source': os.path.basename(ep.audio_file)})
     # Save the decisions before touching Resolve, so they survive a failure there
     if ctx.sidecars and ep.notes:
         ep.notes['resolve_write'] = 'pending' if ep.mapping and not ctx.args.no_apply else 'not attempted'
@@ -588,10 +600,12 @@ def cleanup_work_dir(ep):
 ##############################################################################
 
 def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt, auto_yes, min_confidence,
-                         previous=None):
+                         previous=None, known=None):
     """
     Find unlabeled speakers, reuse decisions from a previous run where there are
-    any, ask OpenAI about the rest, and confirm each name.
+    any, then names that earlier episodes in this run gave the same labels
+    (known: {label: {'name', 'source'}}), ask OpenAI about the rest, and
+    confirm each name.
     Returns: (mapping {label: name}, [labels left unlabeled], notes dict or None)
     notes is None when there was nothing to decide.
     With auto_yes it never reads stdin, so it is safe to run in a background thread.
@@ -645,7 +659,26 @@ def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt,
             else:
                 still_unlabeled.append(label)
 
-    todo = {label: idx for label, idx in unlabeled.items() if label not in reused}
+    # Names given to the same Resolve labels by earlier episodes in this run
+    known = known or {}
+    shared = [label for label in unlabeled
+              if label not in reused and label is not None and label in known]
+    if shared:
+        write_out("Using names from earlier episodes in this run: " + ', '.join(
+            f"{label} -> {known[label]['name']}" for label in shared))
+        for label in shared:
+            notes['speakers'][speaker_id.label_key(label)] = {
+                'segments': len(unlabeled[label]),
+                'suggestion': None,
+                'confidence': None,
+                'evidence': None,
+                'name': known[label]['name'],
+                'decision': 'batch-reused',
+                'source': known[label]['source'],
+            }
+            mapping[label] = known[label]['name']
+
+    todo = {label: idx for label, idx in unlabeled.items() if label not in reused and label not in shared}
     if not todo:
         return mapping, still_unlabeled, notes
 

@@ -121,6 +121,7 @@ class Context:
         # labels are project-wide, so a label means the same voice in every episode.
         self.known_speakers = {}   # label -> {'name': ..., 'source': audio file name}
         self.known_lock = threading.Lock()
+        self.resolve_lost = None   # the episode Resolve stopped responding on, if it did
 
 
 def main():
@@ -337,11 +338,14 @@ def discover(paths, force=False, output=None):
 def run_single(ctx, ep):
     """One episode, every stage on the main thread (so prompts work)"""
     try:
-        for stage in STAGES:
-            if not run_stage(stage, ctx, ep):
+        for stage, uses_resolve in STAGES:
+            if not run_stage(stage, ctx, ep, uses_resolve):
                 break
     finally:
         cleanup_work_dir(ep)
+    if ctx.resolve_lost:
+        write_out("Restart Resolve and run the same command again" +
+                  (" (the speaker names are saved and will be reused)" if ep.notes and ctx.sidecars else ""))
     return 0 if ep.state == 'done' else 1
 
 
@@ -352,6 +356,8 @@ def run_batch(ctx, episodes, skipped):
     Speaker identification and reformatting run in a thread pool. Finished
     speaker identification is exported before the next transcription starts,
     and at most jobs + 1 episodes are in progress at once.
+    If Resolve stops responding, no new episodes start; work already in the
+    background finishes, and the rest are left for a rerun.
     """
     events = queue.Queue()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=ctx.args.jobs, thread_name_prefix='episode')
@@ -368,14 +374,15 @@ def run_batch(ctx, episodes, skipped):
         in_flight.remove(ep)
 
     try:
-        while pending or in_flight:
+        while (pending and not ctx.resolve_lost) or in_flight:
             try:
                 kind, ep, future = events.get_nowait()
             except queue.Empty:
-                if pending and len(in_flight) < lookahead:
+                if pending and not ctx.resolve_lost and len(in_flight) < lookahead:
                     ep = pending.popleft()
                     in_flight.append(ep)
-                    if run_stage(prepare_stage, ctx, ep) and run_stage(transcribe_stage, ctx, ep):
+                    if run_stage(prepare_stage, ctx, ep) and \
+                            run_stage(transcribe_stage, ctx, ep, uses_resolve=True):
                         submit('speakers', speaker_stage, ep)
                     else:
                         finish(ep)
@@ -383,7 +390,12 @@ def run_batch(ctx, episodes, skipped):
                 kind, ep, future = events.get()
 
             ok = future.exception() is None and future.result()
-            if kind == 'speakers' and ok and run_stage(export_stage, ctx, ep):
+            if kind == 'speakers' and ok and ctx.resolve_lost:
+                ep.state = 'stopped'
+                ep.error = "not exported: Resolve stopped responding before this episode's turn"
+                finish(ep)
+                continue
+            if kind == 'speakers' and ok and run_stage(export_stage, ctx, ep, uses_resolve=True):
                 ep.transcription = None  # exported; no need to hold it any longer
                 submit('reformat', reformat_stage, ep)
             else:
@@ -398,20 +410,43 @@ def run_batch(ctx, episodes, skipped):
             if ep.state not in ('done', 'failed'):
                 ep.state = 'interrupted'
             cleanup_work_dir(ep)
-        print_batch_summary(episodes, skipped)
+        print_batch_summary(ctx, episodes, skipped)
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(130)  # don't wait for OpenAI calls still running in the pool
 
     pool.shutdown(wait=True)
-    print_batch_summary(episodes, skipped)
-    return 1 if any(ep.state == 'failed' for ep in episodes) else 0
+    print_batch_summary(ctx, episodes, skipped)
+    return 0 if all(ep.state == 'done' for ep in episodes) else 1
 
 
-def run_stage(stage, ctx, ep):
-    """Run one stage for an episode. Returns True on success; on failure records ep.error and returns False"""
+RESOLVE_GONE = "Resolve stopped responding (crashed or quit?)"
+
+
+def resolve_alive(ctx):
+    """
+    True if the Resolve connection still answers. Once Resolve crashes or quits,
+    calls on its objects fail ("'NoneType' object is not callable") or return None.
+    """
+    try:
+        return bool(ctx.project.GetName())
+    except Exception:
+        return False
+
+
+def run_stage(stage, ctx, ep, uses_resolve=False):
+    """
+    Run one stage for an episode. Returns True on success; on failure records
+    ep.error and returns False. For a stage that calls Resolve (uses_resolve),
+    a failure caused by Resolve going away is reported as such and recorded in
+    ctx.resolve_lost.
+    """
     with episode_tag(ep):
+        gone = False
         try:
+            if uses_resolve and not resolve_alive(ctx):
+                gone = True
+                raise EpisodeError(RESOLVE_GONE)
             stage(ctx, ep)
             return True
         except EpisodeError as e:
@@ -422,14 +457,21 @@ def run_stage(stage, ctx, ep):
         except Exception as e:
             ep.error = f"{type(e).__name__}: {e}"
             log_debug(traceback.format_exc())
+        if uses_resolve and not gone and not resolve_alive(ctx):
+            gone = True
+            ep.error = f"{RESOLVE_GONE}: {ep.error}"
+        if gone and ctx.resolve_lost is None:
+            ctx.resolve_lost = ep
         ep.state = 'failed'
         log_error(f"Failed: {ep.error}")
         return False
 
 
-def print_batch_summary(episodes, skipped):
+def print_batch_summary(ctx, episodes, skipped):
     counts = collections.Counter(ep.state for ep in episodes)
     parts = [f"{counts['done']} done", f"{counts['failed']} failed"]
+    if counts['stopped']:
+        parts.append(f"{counts['stopped']} stopped before export")
     if skipped:
         parts.append(f"{len(skipped)} skipped")
     if counts['interrupted']:
@@ -439,8 +481,13 @@ def print_batch_summary(episodes, skipped):
     write_out("")
     write_out("Batch finished: " + ', '.join(parts))
     for ep in episodes:
-        if ep.state == 'failed':
-            write_out(f"  FAILED {ep.audio_file}: {ep.error}")
+        if ep.state in ('failed', 'stopped'):
+            write_out(f"  {ep.state.upper()} {ep.audio_file}: {ep.error}")
+    if ctx.resolve_lost:
+        write_out("")
+        write_out(f"{RESOLVE_GONE} while working on {ctx.resolve_lost.audio_file}")
+        write_out("Restart Resolve and run the same command again: episodes still without a transcript "
+                  "are picked up, and saved speaker names are reused")
 
 
 ##############################################################################
@@ -481,8 +528,20 @@ def transcribe_stage(ctx, ep):
     if error:
         raise EpisodeError(error)
     if not isinstance(transcription, dict) or not transcription.get('segments'):
-        raise EpisodeError("No transcription available (this pipeline needs Resolve Studio 21.1+ for GetTranscription)")
+        raise EpisodeError(no_transcription_reason(ctx))
     ep.item, ep.transcription = item, transcription
+
+
+def no_transcription_reason(ctx):
+    """Why there is no transcription: an old Resolve, or something else"""
+    try:
+        version = ctx.resolve.GetVersion() or []
+        if [int(v) for v in version[:2]] < [21, 1]:
+            return (f"Resolve {'.'.join(str(v) for v in version[:3])} has no GetTranscription(); "
+                    "this pipeline needs Resolve Studio 21.1+")
+    except Exception:
+        pass
+    return "Resolve returned no transcription for this clip"
 
 
 def speaker_stage(ctx, ep):
@@ -581,7 +640,14 @@ def reformat_stage(ctx, ep):
         write_out("  Still unlabeled: " + ', '.join(label or '(no speaker)' for label in ep.still_unlabeled))
 
 
-STAGES = (prepare_stage, transcribe_stage, speaker_stage, export_stage, reformat_stage)
+# (stage, makes Resolve calls)
+STAGES = (
+    (prepare_stage, False),
+    (transcribe_stage, True),
+    (speaker_stage, False),
+    (export_stage, True),
+    (reformat_stage, False),
+)
 
 
 def cleanup_work_dir(ep):

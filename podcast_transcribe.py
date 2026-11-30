@@ -8,6 +8,15 @@ Podcast transcription pipeline: audio file -> final reformatted transcript.
   4. Export the Resolve-format transcript
   5. Reformat it with transcript_reformatter to the final location
 
+Arguments can be audio files or directories. A directory is searched
+recursively for audio files that have no transcript yet (no <episode>.txt or
+<episode>.md next to them).
+
+With more than one episode, the episodes are pipelined: Resolve transcribes one
+episode at a time on the main thread, while speaker identification and
+reformatting of earlier episodes run in background threads (-j/--jobs). Batch
+runs never prompt; they behave as with --yes.
+
 Scratch files go in a temporary directory that is removed at the end. Two
 working files are kept next to the audio file (unless --no-sidecars):
 
@@ -25,43 +34,120 @@ transcript_reformatter.py. This script only wires them together.
 import sys
 import os
 import argparse
+import collections
+import concurrent.futures
 import configparser
+import contextlib
 import copy
 import json
 import logging
+import queue
 import shutil
 import tempfile
+import threading
 import time
+import traceback
 
 import transcript_reformatter as rf
 import speaker_id
-from transcript_reformatter import write_out, write_status, log_fatal, log_warning, log_error, log_info, log_debug
+from transcript_reformatter import log_fatal
 
 DEFAULT_TIME_FORMAT = rf.DEFAULT_TIME_FORMAT
 LOGGING_FORMAT = rf.LOGGING_FORMAT
 
 DEFAULT_RESOLVE_TRANSCRIBE_DIR = "~/dev/resolve_transcribe"
 DEFAULT_MIN_CONFIDENCE = 0.8
+DEFAULT_JOBS = 2
 
 SIDECAR_TRANSCRIPT = 'resolve.txt'
 SIDECAR_SPEAKERS = 'speakers.json'
 SPEAKERS_VERSION = 1
 
+MEDIA_EXTENSIONS = {
+    '.mp3', '.wav', '.m4a', '.mp4', '.mkv', '.avi', '.mov',
+    '.flac', '.ogg', '.wma', '.aac', '.webm', '.m4v', '.opus',
+}
+TRANSCRIPT_EXTENSIONS = ('.txt', '.md')
+
+MAX_TAG_NAME = 40
+
+
+class EpisodeError(Exception):
+    """A failure that ends one episode but not the batch"""
+
+
+class Episode:
+    def __init__(self, audio_file, output_file, index=1, total=1):
+        self.audio_file = audio_file
+        self.output_file = output_file
+        self.index = index
+        self.base_name = os.path.splitext(os.path.basename(audio_file))[0]
+        self.speakers_file = speaker_id.sidecar_path(audio_file, SIDECAR_SPEAKERS)
+        self.transcript_sidecar = speaker_id.sidecar_path(audio_file, SIDECAR_TRANSCRIPT)
+        name = self.base_name if len(self.base_name) <= MAX_TAG_NAME \
+            else self.base_name[:MAX_TAG_NAME - 3] + '...'
+        self.tag = f"[{index}/{total} {name}]" if total > 1 else ''
+
+        self.state = 'pending'   # pending -> running -> done | failed
+        self.error = None
+        self.work_dir = None
+        self.keep_work = False
+
+        # Passed between stages
+        self.item = None
+        self.transcription = None
+        self.mapping = {}
+        self.still_unlabeled = []
+        self.notes = None
+        self.resolve_write_failed = False
+        self.intermediate = None
+
+
+class Context:
+    """Everything the stages share: options, config and the Resolve session"""
+    def __init__(self, args, openai_config, pipeline, rt, sidecars, min_confidence, auto_yes, batch):
+        self.args = args
+        self.openai_config = openai_config
+        self.pipeline = pipeline
+        self.rt = rt
+        self.sidecars = sidecars
+        self.min_confidence = min_confidence
+        self.auto_yes = auto_yes
+        self.batch = batch
+        self.resolve = None
+        self.project = None
+        self.media_pool = None
+
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Transcribe a podcast in DaVinci Resolve, identify unlabeled speakers with AI, '
-                    'write the names back to Resolve, and reformat the transcript',
-        epilog='Example: podcast_transcribe.py "/Volumes/media/Podcasts/Show/episode.mp3"'
+        description='Transcribe podcasts in DaVinci Resolve, identify unlabeled speakers with AI, '
+                    'write the names back to Resolve, and reformat the transcripts',
+        epilog='Examples:\n'
+               '  podcast_transcribe.py "/Volumes/media/Podcasts/Show/episode.mp3"\n'
+               '  podcast_transcribe.py --list /Volumes/media/Podcasts\n'
+               '  podcast_transcribe.py -j 3 /Volumes/media/Podcasts',
+        formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument('audio_file', help="Podcast audio file")
+    parser.add_argument('paths', nargs='+', metavar='PATH',
+                        help="Podcast audio file, or a directory to search recursively for audio "
+                             "files that have no transcript yet")
     parser.add_argument('-o', '--output', default=None,
-                        help="Final transcript path (default: next to the audio file, with a .txt extension)")
+                        help="Final transcript path (default: next to the audio file, with a .txt extension); "
+                             "only with a single audio file")
     parser.add_argument('-c', '--config', default=None, help="Configuration file path")
-    parser.add_argument('-f', '--force', action='store_true', help="Overwrite the final transcript if it exists")
+    parser.add_argument('-f', '--force', action='store_true',
+                        help="Overwrite the final transcript of an audio file given by name. "
+                             "Directory searches still only pick episodes without a transcript")
+    parser.add_argument('--list', action='store_true',
+                        help="Print the audio files that would be processed, then exit")
+    parser.add_argument('-j', '--jobs', type=int, default=DEFAULT_JOBS,
+                        help=f"Background workers for speaker identification and reformatting when "
+                             f"processing several episodes (default: {DEFAULT_JOBS}). Resolve always "
+                             f"transcribes one episode at a time")
     parser.add_argument('--work-dir', default=None,
-                        help="Use this directory for scratch files and keep it "
-                             "(default: a temporary directory, removed at the end)")
+                        help="Use this directory for scratch files and keep it; with several episodes, "
+                             "each gets a subdirectory (default: a temporary directory, removed at the end)")
     parser.add_argument('--keep-work', action='store_true',
                         help="Keep the temporary scratch directory and print its path")
     parser.add_argument('--no-sidecars', action='store_true',
@@ -70,7 +156,8 @@ def main():
 
     sid = parser.add_argument_group('speaker identification')
     sid.add_argument('-y', '--yes', action='store_true',
-                     help="Don't prompt: accept suggestions at or above --min-confidence, skip the rest")
+                     help="Don't prompt: accept suggestions at or above --min-confidence, skip the rest "
+                          "(always on with several episodes)")
     sid.add_argument('--min-confidence', type=float, default=None,
                      help=f"Confidence needed to auto-accept with --yes (default: config or {DEFAULT_MIN_CONFIDENCE})")
     sid.add_argument('--skip-speaker-id', action='store_true', help="Don't run AI speaker identification")
@@ -102,168 +189,403 @@ def main():
         level = logging.WARNING
     logging.basicConfig(format=LOGGING_FORMAT, datefmt=DEFAULT_TIME_FORMAT, level=level)
 
+    if args.jobs < 1:
+        parser.error("-j/--jobs must be at least 1")
+    if args.output and (len(args.paths) != 1 or os.path.isdir(os.path.expanduser(args.paths[0]))):
+        parser.error("-o/--output needs exactly one audio file")
+
+    ######################################
+    # Find the episodes
+    ######################################
+    audio_files, skipped = discover(args.paths, args.force, args.output)
+
+    if args.list:
+        for path in audio_files:
+            print(path)
+        for path, reason in skipped:
+            write_status(f"Skipping {path}: {reason}")
+        write_status(f"{len(audio_files)} episode(s) to transcribe")
+        return 0
+
+    for path, reason in skipped:
+        write_out(f"Skipping {path}: {reason}")
+    if not audio_files:
+        write_out("Nothing to transcribe")
+        return 0
+
     ######################################
     # Pre-flight: everything that can fail cheaply, before Resolve or the API
     ######################################
-    audio_file = os.path.abspath(os.path.expanduser(args.audio_file))
-    if not os.path.isfile(audio_file):
-        log_fatal(f"Audio file not found: {audio_file}")
-
-    output_file = os.path.abspath(os.path.expanduser(args.output)) if args.output \
-        else os.path.splitext(audio_file)[0] + '.txt'
-    if os.path.exists(output_file) and not args.force:
-        log_fatal(f"Output file already exists: {output_file} (use -f/--force to overwrite)")
-
     config_file = find_config_file(args.config)
     openai_config = rf.load_config(config_file)
     if not openai_config.get('api_key'):
         log_fatal("API key not found in configuration file")
     pipeline = load_pipeline_config(config_file)
-
-    sidecars = pipeline['sidecars'] and not args.no_sidecars
-    if sidecars and not os.access(os.path.dirname(audio_file), os.W_OK):
-        log_fatal(f"Can't write sidecar files next to the audio in {os.path.dirname(audio_file)} "
-                  "(use --no-sidecars to skip them)")
-
-    min_confidence = args.min_confidence if args.min_confidence is not None else pipeline['min_confidence']
     rt = import_resolve_transcribe(pipeline['resolve_transcribe_dir'])
 
-    if args.work_dir:
-        work_dir = os.path.abspath(os.path.expanduser(args.work_dir))
-        os.makedirs(work_dir, exist_ok=True)
-        keep = {'work_dir': True}
+    total = len(audio_files)
+    batch = total > 1
+    min_confidence = args.min_confidence if args.min_confidence is not None else pipeline['min_confidence']
+    ctx = Context(args, openai_config, pipeline, rt,
+                  sidecars=pipeline['sidecars'] and not args.no_sidecars,
+                  min_confidence=min_confidence,
+                  auto_yes=args.yes or batch,
+                  batch=batch)
+
+    episodes = []
+    for i, audio_file in enumerate(audio_files, 1):
+        output_file = os.path.abspath(os.path.expanduser(args.output)) if args.output \
+            else os.path.splitext(audio_file)[0] + '.txt'
+        episodes.append(Episode(audio_file, output_file, i, total))
+
+    if batch:
+        write_out(f"{total} episodes to transcribe, {args.jobs} background worker(s)")
+        if not args.yes and not args.skip_speaker_id:
+            write_out(f"Not prompting for speaker names with several episodes: suggestions at or above "
+                      f"confidence {min_confidence} are accepted (as with --yes)")
     else:
-        work_dir = tempfile.mkdtemp(prefix='podcast_transcribe-')
-        keep = {'work_dir': args.keep_work}
-    log_debug(f"Work directory: {work_dir}")
-
-    try:
-        return run(args, audio_file, output_file, openai_config, pipeline, rt,
-                   work_dir, keep, sidecars, min_confidence)
-    finally:
-        if keep['work_dir']:
-            write_out(f"Work files kept in: {work_dir}")
-        else:
-            shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def run(args, audio_file, output_file, openai_config, pipeline, rt, work_dir, keep, sidecars, min_confidence):
-    base_name = os.path.splitext(os.path.basename(audio_file))[0]
-    speakers_file = speaker_id.sidecar_path(audio_file, SIDECAR_SPEAKERS)
-    transcript_sidecar = speaker_id.sidecar_path(audio_file, SIDECAR_TRANSCRIPT)
+        # Fail before connecting to Resolve, as a single run always has
+        try:
+            check_episode(ctx, episodes[0])
+        except EpisodeError as e:
+            log_fatal(str(e))
 
     ######################################
-    # 1. Transcribe (or reuse) in Resolve
+    # Connect to Resolve once for the whole run
     ######################################
-    write_status(f"Connecting to DaVinci Resolve...")
-    resolve = rt.connect_to_resolve()
-    if not resolve:
+    write_status("Connecting to DaVinci Resolve...")
+    ctx.resolve = rt.connect_to_resolve()
+    if not ctx.resolve:
         log_fatal("Failed to connect to DaVinci Resolve. Is it running?")
-
-    project, media_pool = rt.setup_transcription_project(
-        resolve,
+    ctx.project, ctx.media_pool = rt.setup_transcription_project(
+        ctx.resolve,
         args.project_name or rt.TRANSCRIPTION_PROJECT_NAME,
         args.database or rt.DEFAULT_DATABASE_NAME
     )
-    if not project or not media_pool:
+    if not ctx.project or not ctx.media_pool:
         log_fatal("Failed to set up the Resolve transcription project")
 
-    write_status(f"Transcribing (or reusing existing transcription): {os.path.basename(audio_file)}")
-    item, transcription, error = rt.ensure_transcribed(resolve, project, media_pool, audio_file)
+    if batch:
+        return run_batch(ctx, episodes, skipped)
+    return run_single(ctx, episodes[0])
+
+
+##############################################################################
+# Finding episodes
+##############################################################################
+
+def existing_transcript(audio_file):
+    """Path of a transcript next to the audio file (<episode>.txt or .md), or None"""
+    base = os.path.splitext(audio_file)[0]
+    for ext in TRANSCRIPT_EXTENSIONS:
+        if os.path.isfile(base + ext):
+            return base + ext
+    return None
+
+
+def discover(paths, force=False, output=None):
+    """
+    Audio files to process from file and directory arguments.
+    Directories are searched recursively for audio files with no transcript,
+    skipping hidden files and directories (including macOS '._' files).
+    Returns: ([absolute audio paths], [(path, reason skipped)])
+    """
+    found = []
+    skipped = []
+    seen = set()
+
+    def add(path):
+        key = os.path.realpath(path)
+        if key not in seen:
+            seen.add(key)
+            found.append(path)
+
+    for arg in paths:
+        path = os.path.abspath(os.path.expanduser(arg))
+        if os.path.isdir(path):
+            for dirpath, dirnames, filenames in os.walk(path):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+                for name in sorted(filenames):
+                    if name.startswith('.'):
+                        continue
+                    if os.path.splitext(name)[1].lower() not in MEDIA_EXTENSIONS:
+                        continue
+                    candidate = os.path.join(dirpath, name)
+                    if existing_transcript(candidate):
+                        log_debug(f"Has a transcript: {candidate}")
+                        continue
+                    add(candidate)
+        elif os.path.isfile(path):
+            transcript = os.path.abspath(os.path.expanduser(output)) if output else existing_transcript(path)
+            if transcript and os.path.exists(transcript) and not force:
+                skipped.append((path, f"transcript exists: {transcript} (use -f/--force to overwrite)"))
+            else:
+                add(path)
+        else:
+            log_fatal(f"Not found: {arg}")
+    return found, skipped
+
+
+##############################################################################
+# Running episodes
+##############################################################################
+
+def run_single(ctx, ep):
+    """One episode, every stage on the main thread (so prompts work)"""
+    try:
+        for stage in STAGES:
+            if not run_stage(stage, ctx, ep):
+                break
+    finally:
+        cleanup_work_dir(ep)
+    return 0 if ep.state == 'done' else 1
+
+
+def run_batch(ctx, episodes, skipped):
+    """
+    Pipeline several episodes. The main thread makes every Resolve call:
+    transcribing (one episode at a time) and the short write-back/export.
+    Speaker identification and reformatting run in a thread pool. Finished
+    speaker identification is exported before the next transcription starts,
+    and at most jobs + 1 episodes are in progress at once.
+    """
+    events = queue.Queue()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=ctx.args.jobs, thread_name_prefix='episode')
+    pending = collections.deque(episodes)
+    in_flight = []
+    lookahead = ctx.args.jobs + 1
+
+    def submit(kind, stage, ep):
+        future = pool.submit(run_stage, stage, ctx, ep)
+        future.add_done_callback(lambda f: events.put((kind, ep, f)))
+
+    def finish(ep):
+        cleanup_work_dir(ep)
+        in_flight.remove(ep)
+
+    try:
+        while pending or in_flight:
+            try:
+                kind, ep, future = events.get_nowait()
+            except queue.Empty:
+                if pending and len(in_flight) < lookahead:
+                    ep = pending.popleft()
+                    in_flight.append(ep)
+                    if run_stage(prepare_stage, ctx, ep) and run_stage(transcribe_stage, ctx, ep):
+                        submit('speakers', speaker_stage, ep)
+                    else:
+                        finish(ep)
+                    continue
+                kind, ep, future = events.get()
+
+            ok = future.exception() is None and future.result()
+            if kind == 'speakers' and ok and run_stage(export_stage, ctx, ep):
+                ep.transcription = None  # exported; no need to hold it any longer
+                submit('reformat', reformat_stage, ep)
+            else:
+                if not ok and ep.state != 'failed':
+                    ep.state = 'failed'
+                    ep.error = f"{type(future.exception()).__name__}: {future.exception()}"
+                finish(ep)
+    except KeyboardInterrupt:
+        write_status("Interrupted: stopping (a transcription already started in Resolve keeps running there)")
+        pool.shutdown(wait=False, cancel_futures=True)
+        for ep in in_flight:
+            if ep.state not in ('done', 'failed'):
+                ep.state = 'interrupted'
+            cleanup_work_dir(ep)
+        print_batch_summary(episodes, skipped)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(130)  # don't wait for OpenAI calls still running in the pool
+
+    pool.shutdown(wait=True)
+    print_batch_summary(episodes, skipped)
+    return 1 if any(ep.state == 'failed' for ep in episodes) else 0
+
+
+def run_stage(stage, ctx, ep):
+    """Run one stage for an episode. Returns True on success; on failure records ep.error and returns False"""
+    with episode_tag(ep):
+        try:
+            stage(ctx, ep)
+            return True
+        except EpisodeError as e:
+            ep.error = str(e)
+        except SystemExit:
+            # transcript_reformatter calls sys.exit() on some errors, after logging them
+            ep.error = f"{stage.__name__} stopped on a fatal error (see the log above)"
+        except Exception as e:
+            ep.error = f"{type(e).__name__}: {e}"
+            log_debug(traceback.format_exc())
+        ep.state = 'failed'
+        log_error(f"Failed: {ep.error}")
+        return False
+
+
+def print_batch_summary(episodes, skipped):
+    counts = collections.Counter(ep.state for ep in episodes)
+    parts = [f"{counts['done']} done", f"{counts['failed']} failed"]
+    if skipped:
+        parts.append(f"{len(skipped)} skipped")
+    if counts['interrupted']:
+        parts.append(f"{counts['interrupted']} interrupted")
+    if counts['pending']:
+        parts.append(f"{counts['pending']} not started")
+    write_out("")
+    write_out("Batch finished: " + ', '.join(parts))
+    for ep in episodes:
+        if ep.state == 'failed':
+            write_out(f"  FAILED {ep.audio_file}: {ep.error}")
+
+
+##############################################################################
+# Stages: prepare, transcribe and export make Resolve calls and run on the
+# main thread; speakers and reformat can run in background threads
+##############################################################################
+
+def check_episode(ctx, ep):
+    """Per-episode checks that need no Resolve or API call"""
+    if not os.path.isfile(ep.audio_file):
+        raise EpisodeError(f"Audio file not found: {ep.audio_file}")
+    if os.path.exists(ep.output_file) and not ctx.args.force:
+        raise EpisodeError(f"Output file already exists: {ep.output_file} (use -f/--force to overwrite)")
+    if ctx.sidecars and not os.access(os.path.dirname(ep.audio_file), os.W_OK):
+        raise EpisodeError(f"Can't write sidecar files next to the audio in {os.path.dirname(ep.audio_file)} "
+                           "(use --no-sidecars to skip them)")
+
+
+def prepare_stage(ctx, ep):
+    ep.state = 'running'
+    check_episode(ctx, ep)
+    if ctx.args.work_dir:
+        ep.work_dir = os.path.abspath(os.path.expanduser(ctx.args.work_dir))
+        if ctx.batch:
+            ep.work_dir = os.path.join(ep.work_dir, f"{ep.index:03d}-{ep.base_name}")
+        os.makedirs(ep.work_dir, exist_ok=True)
+        ep.keep_work = True
+    else:
+        ep.work_dir = tempfile.mkdtemp(prefix='podcast_transcribe-')
+        ep.keep_work = ctx.args.keep_work
+    log_debug(f"Work directory: {ep.work_dir}")
+
+
+def transcribe_stage(ctx, ep):
+    """1. Transcribe (or reuse) in Resolve"""
+    write_status(f"Transcribing (or reusing existing transcription): {os.path.basename(ep.audio_file)}")
+    item, transcription, error = ctx.rt.ensure_transcribed(ctx.resolve, ctx.project, ctx.media_pool, ep.audio_file)
     if error:
-        log_fatal(error)
+        raise EpisodeError(error)
     if not isinstance(transcription, dict) or not transcription.get('segments'):
-        log_fatal("No transcription available (this pipeline needs Resolve Studio 21.1+ for GetTranscription)")
+        raise EpisodeError("No transcription available (this pipeline needs Resolve Studio 21.1+ for GetTranscription)")
+    ep.item, ep.transcription = item, transcription
 
-    ######################################
-    # 2-3. Identify, confirm and apply speaker names
-    ######################################
-    mapping = {}
-    still_unlabeled = []
-    notes = None
-    resolve_write_failed = False
-    if not args.skip_speaker_id:
-        previous = None
-        if sidecars and not args.redo_speakers:
-            previous = load_speaker_notes(speakers_file)
-        mapping, still_unlabeled, notes = identify_and_confirm(
-            transcription, audio_file, openai_config, pipeline, rt,
-            auto_yes=args.yes, min_confidence=min_confidence, previous=previous
-        )
-        # Save the decisions before touching Resolve, so they survive a failure there
-        if sidecars and notes:
-            notes['resolve_write'] = 'pending' if mapping and not args.no_apply else 'not attempted'
-            save_speaker_notes(speakers_file, notes)
 
-    if mapping:
-        if args.no_apply:
+def speaker_stage(ctx, ep):
+    """2-3. Identify and confirm speaker names (no Resolve calls)"""
+    if ctx.args.skip_speaker_id:
+        return
+    previous = None
+    if ctx.sidecars and not ctx.args.redo_speakers:
+        previous = load_speaker_notes(ep.speakers_file)
+    ep.mapping, ep.still_unlabeled, ep.notes = identify_and_confirm(
+        ep.transcription, ep.audio_file, ctx.openai_config, ctx.pipeline, ctx.rt,
+        auto_yes=ctx.auto_yes, min_confidence=ctx.min_confidence, previous=previous
+    )
+    # Save the decisions before touching Resolve, so they survive a failure there
+    if ctx.sidecars and ep.notes:
+        ep.notes['resolve_write'] = 'pending' if ep.mapping and not ctx.args.no_apply else 'not attempted'
+        save_speaker_notes(ep.speakers_file, ep.notes)
+
+
+def export_stage(ctx, ep):
+    """3. Write names to Resolve; 4. export the Resolve-format transcript"""
+    rt = ctx.rt
+    transcription = ep.transcription
+    if ep.mapping:
+        if ctx.args.no_apply:
             log_info("--no-apply: renaming speakers in the exported transcript only")
-            transcription = apply_mapping(transcription, mapping)
+            transcription = apply_mapping(transcription, ep.mapping)
             resolve_write = 'skipped (--no-apply)'
         else:
             write_status("Writing speaker names to Resolve...")
-            backup = os.path.join(work_dir, f"{base_name}.transcription-backup.json")
-            changed, error = rt.relabel_speakers(item, mapping, backup_file=backup)
+            backup = os.path.join(ep.work_dir, f"{ep.base_name}.transcription-backup.json")
+            changed, error = rt.relabel_speakers(ep.item, ep.mapping, backup_file=backup)
             if error:
                 # Keep the confirmed names: apply them to the export instead
-                resolve_write_failed = True
-                keep['work_dir'] = True  # holds the backup of the original transcription
+                ep.resolve_write_failed = True
+                ep.keep_work = True  # holds the backup of the original transcription
                 resolve_write = f"failed: {error}"
                 log_warning(f"Failed to write speaker names to Resolve: {error}")
                 log_warning("Applying the names to the exported transcript only; rename them in the "
                             "Resolve UI if you want Resolve to learn these voices")
-                transcription = apply_mapping(transcription, mapping)
+                transcription = apply_mapping(transcription, ep.mapping)
             else:
                 resolve_write = 'ok'
                 write_out(f"Renamed {changed} segments in Resolve")
-                transcription = rt.get_transcription(item)
-        if sidecars and notes:
-            notes['resolve_write'] = resolve_write
-            save_speaker_notes(speakers_file, notes)
+                transcription = rt.get_transcription(ep.item)
+        if ctx.sidecars and ep.notes:
+            ep.notes['resolve_write'] = resolve_write
+            save_speaker_notes(ep.speakers_file, ep.notes)
 
-    ######################################
-    # 4. Export the Resolve-format transcript
-    ######################################
-    intermediate = rt.export_transcription(project, item, transcription, audio_file, work_dir, base_name, 'txt')
-    if not intermediate:
-        log_fatal("Failed to export the Resolve transcript")
-    if sidecars:
+    ep.intermediate = rt.export_transcription(ctx.project, ep.item, transcription, ep.audio_file,
+                                              ep.work_dir, ep.base_name, 'txt')
+    if not ep.intermediate:
+        raise EpisodeError("Failed to export the Resolve transcript")
+    if ctx.sidecars:
         # Saved before reformatting so a reformat failure doesn't lose it
-        with open(intermediate, 'r', encoding='utf-8') as f:
-            write_atomic(transcript_sidecar, f.read())
-        write_out(f"Resolve transcript: {transcript_sidecar}")
+        with open(ep.intermediate, 'r', encoding='utf-8') as f:
+            write_atomic(ep.transcript_sidecar, f.read())
+        write_out(f"Resolve transcript: {ep.transcript_sidecar}")
     else:
-        write_out(f"Resolve transcript: {intermediate}")
+        write_out(f"Resolve transcript: {ep.intermediate}")
 
-    ######################################
-    # 5. Reformat to the final location
-    ######################################
+
+def reformat_stage(ctx, ep):
+    """5. Reformat to the final location (no Resolve calls)"""
+    args = ctx.args
     ok = rf.process_transcript(
-        intermediate, output_file, openai_config,
+        ep.intermediate, ep.output_file, ctx.openai_config,
         skip_sanity_check=args.skip_sanity_check,
         save_failed=args.save_failed,
         include_timestamps=args.timestamps,
         disable_timestamp_adjustment=args.disable_timestamp_adjustment,
-        force=True  # existence was checked during pre-flight
+        force=True  # existence was checked in check_episode()
     )
     if not ok:
-        log_fatal("Reformatting failed")
+        raise EpisodeError("Reformatting failed")
+    ep.state = 'done'
 
-    ######################################
-    # Summary
-    ######################################
-    write_out("")
-    write_out(f"Done: {output_file}")
-    if sidecars and notes:
-        write_out(f"Speaker notes: {speakers_file}")
-    if resolve_write_failed:
+    if not ctx.batch:
+        write_out("")
+    write_out(f"Done: {ep.output_file}")
+    if ctx.sidecars and ep.notes:
+        write_out(f"Speaker notes: {ep.speakers_file}")
+    if ep.resolve_write_failed:
         write_out("  Names applied to the transcript only (Resolve write failed)")
-    for old, new in mapping.items():
+    for old, new in ep.mapping.items():
         write_out(f"  {old or '(no speaker)'} -> {new}")
-    if still_unlabeled:
-        write_out("  Still unlabeled: " + ', '.join(label or '(no speaker)' for label in still_unlabeled))
-    return 0
+    if ep.still_unlabeled:
+        write_out("  Still unlabeled: " + ', '.join(label or '(no speaker)' for label in ep.still_unlabeled))
 
+
+STAGES = (prepare_stage, transcribe_stage, speaker_stage, export_stage, reformat_stage)
+
+
+def cleanup_work_dir(ep):
+    if not ep.work_dir:
+        return
+    with episode_tag(ep):
+        if ep.keep_work:
+            write_out(f"Work files kept in: {ep.work_dir}")
+        else:
+            shutil.rmtree(ep.work_dir, ignore_errors=True)
+    ep.work_dir = None
+
+
+##############################################################################
+# Speaker identification
+##############################################################################
 
 def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt, auto_yes, min_confidence,
                          previous=None):
@@ -272,6 +594,7 @@ def identify_and_confirm(transcription, audio_file, openai_config, pipeline, rt,
     any, ask OpenAI about the rest, and confirm each name.
     Returns: (mapping {label: name}, [labels left unlabeled], notes dict or None)
     notes is None when there was nothing to decide.
+    With auto_yes it never reads stdin, so it is safe to run in a background thread.
     """
     # Drop Resolve's '(...)' silence markers so the model sees clean text
     segments = []
@@ -519,6 +842,65 @@ def import_resolve_transcribe(directory):
         if not hasattr(resolve_transcribe, name):
             log_fatal(f"resolve_transcribe.py in {directory} is too old (missing {name}())")
     return resolve_transcribe
+
+
+##############################################################################
+# Output and logging. Messages from a stage are prefixed with the episode's
+# tag ("[2/7 episode name]") in batch runs, so interleaved lines can be told
+# apart. Each line goes out in a single write so threads don't split it.
+##############################################################################
+
+_local = threading.local()
+
+
+@contextlib.contextmanager
+def episode_tag(ep):
+    previous = getattr(_local, 'tag', '')
+    _local.tag = ep.tag
+    try:
+        yield
+    finally:
+        _local.tag = previous
+
+
+def _tagged(message):
+    tag = getattr(_local, 'tag', '')
+    return f"{tag} {message}" if tag and message else message
+
+
+def _emit(levelname, message, stream):
+    info = {
+        'levelname': levelname,
+        'asctime': time.strftime(DEFAULT_TIME_FORMAT, time.localtime()),
+        'message': _tagged(message),
+    }
+    stream.write(LOGGING_FORMAT % info + '\n')
+    stream.flush()
+
+
+def write_out(message):
+    _emit('OUTPUT', message, sys.stdout)
+
+
+def write_status(message):
+    """Status message to stderr (progress updates independent of logging)"""
+    _emit('STATUS', message, sys.stderr)
+
+
+def log_warning(msg):
+    logging.warning(_tagged(msg))
+
+
+def log_error(msg):
+    logging.error(_tagged(msg))
+
+
+def log_info(msg):
+    logging.info(_tagged(msg))
+
+
+def log_debug(msg):
+    logging.debug(_tagged(msg))
 
 
 if __name__ == '__main__':

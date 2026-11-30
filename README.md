@@ -34,7 +34,21 @@ It runs these steps:
 5. **Export** the Resolve-format transcript and save it next to the audio as `<episode>.resolve.txt` (see below).
 6. **Reformat** it with `transcript_reformatter.py`. The output goes next to the audio file with a `.txt` extension, or to the path given with `-o`.
 
-If the output file already exists, the pipeline stops before touching Resolve or the API unless you pass `-f`.
+If the output file already exists, the episode is skipped before touching Resolve or the API unless you pass `-f`.
+
+### Many episodes at once
+
+Pass a directory (or several) and the script searches it recursively for audio files with no transcript yet: no `<episode>.txt` or `<episode>.md` next to them. Hidden files and directories are ignored, including the macOS `._episode.mp3` files that show up on network volumes.
+
+```bash
+./podcast_transcribe.py --list /Volumes/media/Podcasts   # just print what would be transcribed
+./podcast_transcribe.py /Volumes/media/Podcasts          # transcribe all of them
+./podcast_transcribe.py -j 3 /Volumes/media/Podcasts/Show another-episode.mp3
+```
+
+With more than one episode, the work is pipelined. Resolve can only transcribe one file at a time, so it works through the episodes one by one. Speaker identification and reformatting for finished episodes run in the background (`-j/--jobs` workers, default 2). Writing speaker names back to Resolve and exporting take a few seconds and happen between transcriptions. At most `jobs + 1` episodes are in progress at once, so if reformatting falls behind, Resolve waits.
+
+A batch never prompts: speaker names are handled as with `--yes`. Each episode's messages are prefixed with `[n/total name]`. A failure ends only that episode; the run finishes with a summary and exits non-zero if any episode failed. In a directory search, `-f` does not re-transcribe episodes that already have a transcript; it only applies to audio files named on the command line. Ctrl-C stops the batch and removes its temporary work directories. A transcription Resolve has already started keeps running there and is reused next time.
 
 Useful options:
 
@@ -62,7 +76,7 @@ The `<episode>.<tag>.<ext>` naming keeps these out of the qdrant-rag podcast loa
 
 ### Scratch files
 
-Everything else (the export before it's copied, the transcription backup) goes in a fresh temporary directory that is removed when the run ends. `--keep-work` keeps it and prints its path; `--work-dir PATH` uses a fixed directory and never deletes it. The directory is also kept automatically when the Resolve speaker write fails, since it holds the backup of the original transcription.
+Everything else (the export before it's copied, the transcription backup) goes in a fresh temporary directory that is removed when the run ends. `--keep-work` keeps it and prints its path; `--work-dir PATH` uses a fixed directory and never deletes it (in a batch, each episode gets an `NNN-<episode>` subdirectory). The directory is also kept automatically when the Resolve speaker write fails, since it holds the backup of the original transcription.
 
 The pipeline reads the same `transcript_reformatter.conf`, plus an optional `[pipeline]` section. See `transcript_reformatter.conf.example` for `resolve_transcribe_dir`, `speaker_id_model`, `min_confidence` and `sidecars`.
 

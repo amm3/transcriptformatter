@@ -169,12 +169,15 @@ def load_config(config_path=None):
             log_fatal("Configuration file missing [openai] section")
         
         config['api_key'] = parser.get('openai', 'api_key', fallback=None)
-        config['model'] = parser.get('openai', 'model', fallback='gpt-4o')
+        config['model'] = parser.get('openai', 'model', fallback='gpt-6-luna')
         config['max_tokens'] = parser.getint('openai', 'max_tokens', fallback=16000)
         config['temperature'] = parser.getfloat('openai', 'temperature', fallback=0.3)
         config['max_continuations'] = parser.getint('openai', 'max_continuations', fallback=10)
-        
-        log_debug(f"Configuration loaded: model={config['model']}, max_tokens={config['max_tokens']}")
+        # Blank means "don't send it" (for non-reasoning models such as gpt-4.1)
+        config['reasoning_effort'] = parser.get('openai', 'reasoning_effort', fallback='none').strip()
+
+        log_debug(f"Configuration loaded: model={config['model']}, max_tokens={config['max_tokens']}, "
+                  f"reasoning_effort={config['reasoning_effort'] or '(not sent)'}")
         
     except Exception as e:
         log_fatal(f"Error parsing configuration file: {e}")
@@ -1076,16 +1079,22 @@ def reformat_with_continuation(client, transcript_text, config):
     continuation_count = 0
     max_continuations = config.get('max_continuations', 10)
     
+    request_args = {
+        'model': config['model'],
+        'max_completion_tokens': config['max_tokens'],
+    }
+    effort = config.get('reasoning_effort', '')
+    if effort:
+        request_args['reasoning_effort'] = effort
+    # Reasoning models reject temperature unless reasoning effort is 'none'
+    if effort in ('', 'none'):
+        request_args['temperature'] = config['temperature']
+
     log_info("Sending request to OpenAI API...")
-    
+
     while continuation_count <= max_continuations:
         try:
-            response = client.chat.completions.create(
-                model=config['model'],
-                messages=messages,
-                max_tokens=config['max_tokens'],
-                temperature=config['temperature']
-            )
+            response = client.chat.completions.create(messages=messages, **request_args)
             
             chunk = response.choices[0].message.content
             finish_reason = response.choices[0].finish_reason

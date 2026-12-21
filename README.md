@@ -112,7 +112,8 @@ Each piece still runs on its own:
    ```ini
    [openai]
    api_key = sk-your-actual-api-key-here
-   model = gpt-4o
+   model = gpt-6-luna
+   reasoning_effort = none
    max_tokens = 16000
    temperature = 0.3
    max_continuations = 10
@@ -253,15 +254,19 @@ optional arguments:
 ### `[openai]` Section
 
 - **`api_key`** (required): Your OpenAI API key
-- **`model`** (default: `gpt-4o`): Which GPT model to use
-  - Recommended: `gpt-4o` (fast and capable)
-  - Alternatives: `gpt-4o-mini`, `gpt-4-turbo`, `o1-preview`
+- **`model`** (default: `gpt-6-luna`): Which GPT model to use
+  - Recommended: `gpt-6-luna` (OpenAI's model for focused, high-volume tasks, and its listed replacement for `gpt-4o` and `gpt-4.1`, which shut down on January 14, 2027)
+- **`reasoning_effort`** (default: `none`): Reasoning effort for reasoning models (`none`, `low`, `medium`, `high`)
+  - `none` behaves most like the older non-reasoning models and is enough for this task
+  - Leave it blank for a non-reasoning model, which rejects the setting
 - **`max_tokens`** (default: `16000`): Maximum response length
+  - Sent as `max_completion_tokens`, which on reasoning models also counts reasoning tokens
   - Increase for longer transcripts
   - Decrease to save on API costs
 - **`temperature`** (default: `0.3`): Response randomness (0.0-2.0)
   - Lower = more consistent
   - This task works best with low temperature
+  - Only sent when `reasoning_effort` is `none` or blank; reasoning models reject it otherwise
 - **`max_continuations`** (default: `10`): Maximum continuation attempts
   - Prevents infinite loops
   - 10 is usually more than enough
